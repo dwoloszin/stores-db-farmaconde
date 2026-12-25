@@ -297,7 +297,7 @@ class StoreDB:
     # ------------------------------------------------------------------
 
     def save(self, offers: List[Dict], batch_size: int = 200, verbose: bool = True,
-             preserve_promo: bool = False) -> Dict[str, int]:
+             preserve_promo: bool = False, single_price: bool = False) -> Dict[str, int]:
         """
         Upsert offers and append price_history rows for changed prices.
         Returns {"upserted": N, "history_inserted": N, "skipped_zero": N}.
@@ -306,17 +306,21 @@ class StoreDB:
         (e.g. Drogasil/Drogaraia, where a separate daily enrichment pass owns
         promo_price/discount_pct) — the upsert then keeps the existing values
         instead of nulling them out on every listing scrape.
+        Set single_price=True when the listing only exposes the SELLING price
+        (Drogasil/Drogaraia via Algolia) and an enricher owns the "de/por" pair:
+        if the incoming price equals the stored promo_price, nothing changed, so
+        the stored pair is kept. Otherwise every run logs two false price changes.
         Automatically reconnects once on SSL/network drop.
         """
         try:
-            return self._save_impl(offers, batch_size, verbose, preserve_promo)
+            return self._save_impl(offers, batch_size, verbose, preserve_promo, single_price)
         except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
             print(f"  DB connection lost ({exc.__class__.__name__}: {exc}) — reconnecting and retrying...")
             self._reconnect()
-            return self._save_impl(offers, batch_size, verbose, preserve_promo)
+            return self._save_impl(offers, batch_size, verbose, preserve_promo, single_price)
 
     def _save_impl(self, offers: List[Dict], batch_size: int = 200, verbose: bool = True,
-                   preserve_promo: bool = False) -> Dict[str, int]:
+                   preserve_promo: bool = False, single_price: bool = False) -> Dict[str, int]:
         now      = datetime.now(timezone.utc)
         store_id = self.STORE_ID
 
@@ -358,7 +362,17 @@ class StoreDB:
 
         # When preserve_promo is set, the listing scrape must not clobber the
         # promo_price/discount_pct/is_discounted that the daily enrichment owns.
-        if preserve_promo:
+        regular_set = "EXCLUDED.regular_price"
+        if single_price:
+            same = ("(offers.promo_price = EXCLUDED.regular_price "
+                    "AND offers.promo_price < offers.regular_price)")
+            regular_set = f"CASE WHEN {same} THEN offers.regular_price ELSE EXCLUDED.regular_price END"
+            promo_set = (
+                f"promo_price   = CASE WHEN {same} THEN offers.promo_price ELSE EXCLUDED.promo_price END,\n"
+                f"                discount_pct  = CASE WHEN {same} THEN offers.discount_pct ELSE EXCLUDED.discount_pct END,\n"
+                f"                is_discounted = CASE WHEN {same} THEN TRUE ELSE EXCLUDED.is_discounted END,"
+            )
+        elif preserve_promo:
             promo_set = (
                 "promo_price   = COALESCE(EXCLUDED.promo_price, offers.promo_price),\n"
                 "                discount_pct  = COALESCE(EXCLUDED.discount_pct, offers.discount_pct),\n"
@@ -387,7 +401,7 @@ class StoreDB:
                 brand         = EXCLUDED.brand,
                 category_path = EXCLUDED.category_path,
                 ean           = COALESCE(NULLIF(EXCLUDED.ean, ''), offers.ean),
-                regular_price = EXCLUDED.regular_price,
+                regular_price = {regular_set},
                 {promo_set}
                 unit          = EXCLUDED.unit,
                 is_available  = EXCLUDED.is_available,

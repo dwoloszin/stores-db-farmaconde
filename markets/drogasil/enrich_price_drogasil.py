@@ -40,6 +40,15 @@ _NEXT_DATA_RE = re.compile(
 )
 
 
+# The WAF answers blocked clients with HTTP 200 + a tiny JSON error, so a block looks
+# like "no promos". Stop and fail once this many pages in a row yield no price at all.
+BLOCKED_AFTER = 300
+
+
+class EnrichmentBlocked(RuntimeError):
+    """No product page could be parsed: the storefront is blocking us."""
+
+
 def _make_session() -> requests.Session:
     s = requests.Session()
     s.headers.update({
@@ -97,7 +106,7 @@ def enrich(db, limit: Optional[int] = None, workers: int = 16, min_price: float 
     if not total:
         return {"fetched": 0, "with_promo": 0, "updated": 0}
 
-    fetched = with_promo = updated = 0
+    fetched = with_promo = updated = parsed = 0
     pending: Dict[str, tuple] = {}
     session = _make_session()
 
@@ -108,10 +117,14 @@ def enrich(db, limit: Optional[int] = None, workers: int = 16, min_price: float 
             pid, res = fut.result()
             fetched += 1
             if res is not None:
+                parsed += 1
                 reg, promo, disc = res
                 pending[pid] = (reg, promo, disc)
                 if promo is not None:
                     with_promo += 1
+            if parsed == 0 and fetched >= BLOCKED_AFTER:
+                pool.shutdown(wait=False, cancel_futures=True)
+                break
             if len(pending) >= 500:
                 updated += db.update_promo_prices(pending)
                 pending.clear()
@@ -120,6 +133,10 @@ def enrich(db, limit: Optional[int] = None, workers: int = 16, min_price: float 
 
     if pending:
         updated += db.update_promo_prices(pending)
+
+    if parsed == 0:
+        raise EnrichmentBlocked(
+            f"0 of {fetched:,} product pages had a price - storefront is blocking us; promos NOT updated")
 
     print(f"\nFetched {fetched:,} pages — {with_promo:,} real promos found, {updated:,} rows updated.")
     return {"fetched": fetched, "with_promo": with_promo, "updated": updated}
@@ -136,6 +153,11 @@ if __name__ == "__main__":
     from db.db_manager import DrogasilDB, load_env
     load_env(args.env)
     db = DrogasilDB()
-    stats = enrich(db, limit=args.limit, workers=args.workers, min_price=args.min_price)
-    db.close()
+    try:
+        stats = enrich(db, limit=args.limit, workers=args.workers, min_price=args.min_price)
+    except EnrichmentBlocked as exc:
+        print(f"::error::Price enrichment blocked: {exc}")
+        sys.exit(1)
+    finally:
+        db.close()
     print(f"\nDone. Pages: {stats['fetched']:,}  promos: {stats['with_promo']:,}  updated: {stats['updated']:,}")

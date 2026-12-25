@@ -1,22 +1,30 @@
 """
-scraper_farmaconde.py - Scraper for Farmaconde (https://www.farmaconde.com.br)
+scraper_farmaconde.py — Scraper for Farmaconde (https://www.farmaconde.com.br)
 
-Platform: VTEX storefront with public catalog endpoint.
-Data source:
-    GET /api/catalog_system/pub/products/search?_from=N&_to=M
-
-The endpoint already returns product name, category, product URL, image,
-EAN (inside SKU items), and commercial offer prices.
+Platform  : Rheon / LeanCommerce (server-rendered React). Until 2026-12-17 the store
+            was on VTEX; its catalog API now answers 404.
+Discovery : /sitemap.xml -> cdn.rheon.com.br/sitemaps/farmaconde/products-N.xml (~16k URLs).
+Per page  : JSON-LD Product (name, brand, image, availability) + BreadcrumbList, and the
+            embedded store state, which holds the SKU:
+                skus:[{sku:"250324",...,ean:"789...",estoque:999,
+                       preco:{precoDe:21.27,precoPor:13.89,desconto:35}}]
+Product id: `sku` equals the old VTEX itemId, so price_history continues across the move.
+Prices    : precoPor = selling price; precoDe (only on promo) = reference price.
+Stock     : `estoque` is always 999 (placeholder) -> stored as NULL.
 
 Usage:
-    python -m markets.farmaconde.scraper_farmaconde
-    python -m markets.farmaconde.scraper_farmaconde --limit 500
-    python -m markets.farmaconde.scraper_farmaconde --csv
+    python -m markets.farmaconde.scraper_farmaconde              # scrape -> DB
+    python -m markets.farmaconde.scraper_farmaconde --limit 300  # test run -> DB
+    python -m markets.farmaconde.scraper_farmaconde --csv        # scrape -> DB + CSV
 """
 
 import csv
+import json
+import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -24,12 +32,12 @@ import requests
 
 sys.stdout.reconfigure(line_buffering=True)
 
-BASE_URL = "https://www.farmaconde.com.br"
-STORE_ID = "farmaconde"
-SEARCH_ENDPOINT = f"{BASE_URL}/api/catalog_system/pub/products/search"
-PAGE_SIZE = 50
-DELAY = 0.12
-MAX_EMPTY_PAGES = 2
+BASE_URL  = "https://www.farmaconde.com.br"
+STORE_ID  = "farmaconde"
+WORKERS   = 6
+MAX_TRIES = 4
+BATCH_SIZE = 300
+MIN_PARSED_RATIO = 0.5   # below this the site changed or is refusing us -> fail the run
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -37,264 +45,205 @@ BROWSER_UA = (
     "Chrome/124.0.0.0 Safari/537.36"
 )
 
+_RE_LOC  = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
+_RE_LD   = re.compile(r'<script type="application/ld\+json">(.*?)</script>', re.S)
+_RE_SKUS = re.compile(r"skus:\$R\[\d+\]=\[(.*?)\]\}\],descricoes:", re.S)
+_RE_SKU  = re.compile(
+    r'\{sku:"([^"]+)"[^{}]*?\bean:"([^"]*)"[^{}]*?\bpreco:\$R\[\d+\]=\{([^{}]*)\}'
+)
+
+_thread_local = threading.local()
+
 
 def _make_session() -> requests.Session:
     s = requests.Session()
-    s.headers.update(
-        {
-            "User-Agent": BROWSER_UA,
-            "Accept": "application/json,text/plain,*/*",
-            "Accept-Language": "pt-BR,pt;q=0.9",
-        }
-    )
+    s.headers.update({
+        "User-Agent":      BROWSER_UA,
+        "Accept":          "text/html,application/xhtml+xml,application/xml,*/*",
+        "Accept-Language": "pt-BR,pt;q=0.9",
+    })
     return s
 
 
-def _to_float(v: Any) -> Optional[float]:
-    if v is None or v == "":
-        return None
-    try:
-        return float(str(v).replace(",", "."))
-    except (ValueError, TypeError):
-        return None
+def _worker_session() -> requests.Session:
+    s = getattr(_thread_local, "session", None)
+    if s is None:
+        s = _thread_local.session = _make_session()
+    return s
 
 
-def _clean_path(parts: List[str]) -> str:
-    out: List[str] = []
-    for p in parts:
-        p = str(p or "").strip().strip("/")
-        if p:
-            out.append(p)
-    return " > ".join(out)
-
-
-def _pick_sku(item: Dict[str, Any]) -> Dict[str, Any]:
-    skus = item.get("items") or []
-    if not skus:
-        return {}
-
-    # Prefer first available SKU if possible.
-    for sku in skus:
-        sellers = sku.get("sellers") or []
-        for seller in sellers:
-            offer = seller.get("commertialOffer") or {}
-            if (offer.get("AvailableQuantity") or 0) > 0:
-                return sku
-    return skus[0]
-
-
-def _pick_offer(sku: Dict[str, Any]) -> Dict[str, Any]:
-    sellers = sku.get("sellers") or []
-    if not sellers:
-        return {}
-
-    # Choose lowest positive price offer.
-    best: Optional[Dict[str, Any]] = None
-    best_price: Optional[float] = None
-    for seller in sellers:
-        offer = seller.get("commertialOffer") or {}
-        price = _to_float(offer.get("Price"))
-        if price is None or price <= 0:
-            continue
-        if best is None or best_price is None or price < best_price:
-            best = offer
-            best_price = price
-    return best or (sellers[0].get("commertialOffer") or {})
-
-
-def _standardize(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    sku = _pick_sku(raw)
-    offer = _pick_offer(sku)
-
-    product_id = str(
-        sku.get("itemId")
-        or raw.get("productId")
-        or raw.get("productReference")
-        or ""
-    ).strip()
-    name = str(raw.get("productName") or "").strip()
-    if not product_id or not name:
-        return None
-
-    price = _to_float(offer.get("Price"))
-    list_price = _to_float(offer.get("ListPrice"))
-    if price is None and list_price is None:
-        return None
-
-    if list_price is None and price is not None:
-        regular_price = price
-        promo_price = None
-    elif price is None and list_price is not None:
-        regular_price = list_price
-        promo_price = None
-    else:
-        regular_price = max(float(list_price), float(price))
-        promo_price = min(float(list_price), float(price)) if float(price) < float(list_price) else None
-
-    if regular_price is None or regular_price <= 0:
-        return None
-
-    discount_pct = (
-        round((1 - promo_price / regular_price) * 100, 1)
-        if promo_price and regular_price > 0
-        else None
-    )
-
-    categories = raw.get("categories") or []
-    category_path = _clean_path(categories)
-    if not category_path:
-        category_path = str(raw.get("categoriesIds") or "").strip("/")
-
-    link_text = str(raw.get("linkText") or "").strip()
-    product_url = f"{BASE_URL}/{link_text}/p" if link_text else ""
-
-    images = sku.get("images") or []
-    image_url = ""
-    if images:
-        image_url = str(images[0].get("imageUrl") or images[0].get("imageLabel") or "").strip()
-
-    ean = str(sku.get("ean") or "").strip()
-    available_qty = _to_float(offer.get("AvailableQuantity"))
-    is_available = bool(available_qty is None or available_qty > 0)
-
-    brand = str(raw.get("brand") or "").strip()
-    offer_tag = str(raw.get("clusterHighlights") or "").strip()
-
-    return {
-        "product_id": product_id,
-        "store_id": STORE_ID,
-        "product_name": name,
-        "brand": brand,
-        "category_path": category_path,
-        "ean": ean,
-        "regular_price": regular_price,
-        "promo_price": promo_price,
-        "discount_pct": discount_pct,
-        "unit": "",
-        "is_available": is_available,
-        "stock": int(available_qty) if available_qty is not None else None,
-        "offer_tag": offer_tag,
-        "product_url": product_url,
-        "image_url": image_url,
-        "scraped_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-    }
-
-
-def _fetch_page(session: requests.Session, from_idx: int, to_idx: int) -> List[Dict[str, Any]]:
-    for attempt in range(3):
+def _get(session: requests.Session, url: str) -> Optional[requests.Response]:
+    for attempt in range(MAX_TRIES):
         try:
-            r = session.get(
-                SEARCH_ENDPOINT,
-                params={"_from": from_idx, "_to": to_idx},
-                timeout=35,
-            )
-            if r.status_code == 429:
-                sleep_s = 10 + attempt * 5
-                print(f"  Rate limited on range {from_idx}-{to_idx}; sleeping {sleep_s}s")
-                time.sleep(sleep_s)
-                continue
-            if r.status_code not in (200, 206):
-                print(f"  HTTP {r.status_code} on range {from_idx}-{to_idx}")
-                return []
-            data = r.json()
-            return data if isinstance(data, list) else []
-        except requests.exceptions.RequestException as exc:
-            if attempt == 2:
-                print(f"  Request error on range {from_idx}-{to_idx}: {exc}")
-                return []
-            time.sleep(2 + attempt * 2)
+            r = session.get(url, timeout=30)
+        except requests.RequestException:
+            time.sleep(2 * (attempt + 1))
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(4 * (attempt + 1))
+            continue
+        return r if r.status_code == 200 else None
+    return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Discovery
+# ──────────────────────────────────────────────────────────────────────────────
+
+def fetch_product_urls(session: requests.Session) -> List[str]:
+    index = _get(session, f"{BASE_URL}/sitemap.xml")
+    if index is None:
+        print("  sitemap index unreachable")
+        return []
+    urls: Dict[str, None] = {}
+    for sub in _RE_LOC.findall(index.text):
+        if "/products-" not in sub:
+            continue
+        r = _get(session, sub)
+        found = [u for u in _RE_LOC.findall(r.text) if "/p/" in u] if r is not None else []
+        print(f"  {sub.rsplit('/', 1)[-1]}: {len(found):,}" + ("" if r is not None else "  (FAILED)"))
+        for u in found:
+            # The sitemap lists the bare domain, which redirects to www on every page.
+            urls[re.sub(r"^https?://(www\.)?farmaconde\.com\.br", BASE_URL, u)] = None
+    print(f"  Product URLs in sitemap: {len(urls):,}")
+    return list(urls)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Product page -> offers
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _price(body: str, key: str) -> Optional[float]:
+    m = re.search(r"\b%s:(\d*\.?\d+)" % key, body)
+    return float(m.group(1)) if m else None
+
+
+def _clean_ean(raw: str) -> str:
+    e = (raw or "").strip()
+    return e if e.isdigit() and 8 <= len(e) <= 14 and not e.startswith(("000", "999")) else ""
+
+
+def _json_ld(html: str) -> Dict[str, Dict]:
+    """{"Product": {...}, "BreadcrumbList": {...}} from the page's JSON-LD."""
+    out: Dict[str, Dict] = {}
+    for block in _RE_LD.findall(html):
+        try:
+            data = json.loads(block, strict=False)
         except ValueError:
-            return []
-    return []
+            continue
+        for node in (data.get("@graph") or [data]) if isinstance(data, dict) else []:
+            if isinstance(node, dict):
+                out.setdefault(str(node.get("@type")), node)
+    return out
 
 
-def scrape(db, limit: Optional[int] = None) -> Dict[str, int]:
-    seen_ids: set = set()
+def parse_product(url: str, html: str) -> List[Dict[str, Any]]:
+    ld = _json_ld(html)
+    product = ld.get("Product")
+    block = _RE_SKUS.search(html)
+    if not product or not block:
+        return []
+    name = str(product.get("name") or "").strip()
+    if not name:
+        return []
 
-    session = _make_session()
+    crumbs = (ld.get("BreadcrumbList") or {}).get("itemListElement") or []
+    category = " > ".join(str(c.get("name") or "").strip() for c in crumbs if c.get("name"))
+    brand = product.get("brand") or {}
+    images = product.get("image") or []
+    image = images[0] if isinstance(images, list) and images else (images or "")
+    ld_offer = product.get("offers") or {}
+    if isinstance(ld_offer, list):
+        ld_offer = ld_offer[0] if ld_offer else {}
+    available = str(ld_offer.get("availability") or "").endswith("InStock")
 
-    total_upserted = 0
-    total_history = 0
-    total_skipped = 0
-    total_saved = 0
+    offers = []
+    for sku, ean, prices in _RE_SKU.findall(block.group(1)):
+        selling, reference = _price(prices, "precoPor"), _price(prices, "precoDe")
+        if not selling or selling <= 0:
+            continue
+        on_promo = reference is not None and reference > selling
+        offers.append({
+            "product_id":    sku,
+            "store_id":      STORE_ID,
+            "product_name":  name,
+            "brand":         str(brand.get("name") if isinstance(brand, dict) else brand or "").strip(),
+            "category_path": category,
+            "ean":           _clean_ean(ean),
+            "regular_price": reference if on_promo else selling,
+            "promo_price":   selling if on_promo else None,
+            "discount_pct":  round((1 - selling / reference) * 100, 1) if on_promo else None,
+            "unit":          "",
+            "is_available":  available,
+            "stock":         None,
+            "offer_tag":     "",
+            "is_discounted": on_promo,
+            "product_url":   url,
+            "image_url":     image,
+            "scraped_at":    datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        })
+    return offers
 
+
+def _fetch_product(url: str) -> List[Dict[str, Any]]:
+    r = _get(_worker_session(), url)
+    if r is None:
+        return []
+    r.encoding = "utf-8"
+    return parse_product(url, r.text)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Main scrape
+# ──────────────────────────────────────────────────────────────────────────────
+
+def scrape(db, limit: Optional[int] = None, workers: int = WORKERS,
+           collect: Optional[List[Dict[str, Any]]] = None) -> Dict[str, int]:
+    totals = {"upserted": 0, "history_inserted": 0, "skipped_zero": 0, "total_unique": 0,
+              "pages": 0, "parsed_pages": 0}
+
+    print("Fetching product URLs from sitemap ...")
+    urls = fetch_product_urls(_make_session())
+    if limit:
+        urls = urls[:limit]
+    if not urls:
+        return totals
+
+    seen: set = set()
     batch: List[Dict[str, Any]] = []
-    batch_size = 200
 
     def _flush() -> None:
-        nonlocal total_upserted, total_history, total_skipped, total_saved
         if not batch:
             return
         stats = db.save(batch, verbose=False)
-        total_upserted += stats["upserted"]
-        total_history += stats["history_inserted"]
-        total_skipped += stats["skipped_zero"]
-        total_saved += stats["upserted"]
-        print(
-            f"    -> saved {stats['upserted']} | "
-            f"price changes {stats['history_inserted']} | "
-            f"cumul {total_saved}"
-        )
+        for k in ("upserted", "history_inserted", "skipped_zero"):
+            totals[k] += stats[k]
+        batch.clear()
 
-    idx = 0
-    empty_pages = 0
-    scanned = 0
-
-    while True:
-        from_idx = idx
-        to_idx = idx + PAGE_SIZE - 1
-        page = _fetch_page(session, from_idx, to_idx)
-
-        if not page:
-            empty_pages += 1
-            if empty_pages >= MAX_EMPTY_PAGES:
-                break
-            idx += PAGE_SIZE
-            continue
-
-        empty_pages = 0
-        scanned += len(page)
-
-        new_this_page = 0
-        for raw in page:
-            offer = _standardize(raw)
-            if not offer:
-                continue
-            pid = str(offer.get("product_id") or "").strip()
-            if not pid or pid in seen_ids:
-                continue
-            seen_ids.add(pid)
-            batch.append(offer)
-            new_this_page += 1
-
-            if limit and total_saved + len(batch) >= limit:
-                break
-
-        print(
-            f"  range={from_idx:>5}-{to_idx:<5} got={len(page):>3} "
-            f"new={new_this_page:>3} buffered={len(batch):>3} saved={total_saved:>5}"
-        )
-
-        if len(batch) >= batch_size or (limit and total_saved + len(batch) >= limit):
-            _flush()
-            batch.clear()
-
-        if limit and total_saved >= limit:
-            print(f"Limit {limit} reached - stopping.")
-            break
-
-        idx += PAGE_SIZE
-        time.sleep(DELAY)
-
+    print(f"Fetching {len(urls):,} product pages with {workers} workers ...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for fut in as_completed([pool.submit(_fetch_product, u) for u in urls]):
+            offers = fut.result()
+            totals["pages"] += 1
+            totals["parsed_pages"] += bool(offers)
+            for o in offers:
+                if o["product_id"] in seen:
+                    continue
+                seen.add(o["product_id"])
+                batch.append(o)
+                if collect is not None:
+                    collect.append(o)
+            if len(batch) >= BATCH_SIZE:
+                _flush()
+            if totals["pages"] % 1000 == 0:
+                print(f"  [{totals['pages']:>6}/{len(urls)}] parsed={totals['parsed_pages']} "
+                      f"saved={totals['upserted']}")
     _flush()
-    batch.clear()
 
-    return {
-        "upserted": total_upserted,
-        "history_inserted": total_history,
-        "skipped_zero": total_skipped,
-        "total_unique": total_saved,
-    }
+    totals["total_unique"] = len(seen)
+    print(f"\nFinished: {len(seen):,} products from {totals['pages']:,} pages "
+          f"({totals['pages'] - totals['parsed_pages']:,} failed/skipped).")
+    return totals
 
 
 CSV_FIELDS = [
@@ -316,30 +265,34 @@ def save_csv(offers: List[Dict[str, Any]], path: str) -> None:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(
-        description="Scrape Farmaconde -> PostgreSQL (DB always written; CSV optional)"
-    )
-    parser.add_argument("--limit", type=int, default=None, help="Stop after N products (test)")
-    parser.add_argument("--csv", action="store_true", help="Also export a CSV file after scrape")
-    parser.add_argument("--output", type=str, default=None, help="CSV path (implies --csv)")
-    parser.add_argument("--env", type=str, default=".env", help=".env file path")
+    parser = argparse.ArgumentParser(description="Scrape Farmaconde -> PostgreSQL")
+    parser.add_argument("--limit",   type=int, default=None, help="Stop after N product pages (test)")
+    parser.add_argument("--workers", type=int, default=WORKERS, help=f"Parallel workers (default: {WORKERS})")
+    parser.add_argument("--csv",     action="store_true", help="Also export a CSV file after scrape")
+    parser.add_argument("--output",  type=str, default=None, help="CSV path (implies --csv)")
+    parser.add_argument("--env",     type=str, default=".env", help=".env file path")
     args = parser.parse_args()
 
     from db.db_manager import FarmacondeDB, load_env
-
     load_env(args.env)
 
+    rows: Optional[List[Dict[str, Any]]] = [] if (args.csv or args.output) else None
     db = FarmacondeDB()
-    stats = scrape(db, limit=args.limit)
-    db.close()
+    try:
+        stats = scrape(db, limit=args.limit, workers=args.workers, collect=rows)
+    finally:
+        db.close()
+
+    if rows:
+        save_csv(rows, args.output or f"farmaconde_{datetime.now():%Y%m%d_%H%M}.csv")
 
     print("\nDone.")
-    print(
-        f"  Upserted: {stats['upserted']:,}  "
-        f"history: {stats['history_inserted']:,}  "
-        f"skipped (zero): {stats['skipped_zero']:,}"
-    )
+    print(f"  Upserted: {stats['upserted']:,}  "
+          f"skipped (zero): {stats['skipped_zero']:,}")
 
     if stats["upserted"] == 0:
         print("ERROR: 0 products scraped — treating as failure.")
+        sys.exit(1)
+    if stats["parsed_pages"] < MIN_PARSED_RATIO * stats["pages"]:
+        print(f"ERROR: only {stats['parsed_pages']:,} of {stats['pages']:,} pages parsed — treating as failure.")
         sys.exit(1)

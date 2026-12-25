@@ -191,7 +191,7 @@ def scrape(db, limit: Optional[int] = None) -> Dict:
         nonlocal total_saved, total_upserted, total_history, total_skipped
         if not batch:
             return
-        stats = db.save(batch, verbose=False)
+        stats = db.save(batch, verbose=False, single_price=True)
         total_saved    += stats["upserted"]
         total_upserted += stats["upserted"]
         total_history  += stats["history_inserted"]

@@ -17,7 +17,7 @@ PostgreSQL database (NeonDB), with automatic price-change history.
 | Farmais | VTEX | inline |
 | Panvel | Angular SPA / API | product page (enrichment) |
 | Farmácias App | Typesense API | inline |
-| Farmaconde | — | product page (enrichment) |
+| Farmaconde | Rheon / LeanCommerce | inline (product page) |
 
 ## How it works
 

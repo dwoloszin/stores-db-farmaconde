@@ -1,7 +1,7 @@
 # .github/workflows/scrape.yml
 #
 # Per-store scraper workflow — injected into each store repo by deploy/deploy.py.
-# The cron schedule is replaced by deploy.py (31 1,5,9,13,17,21 * * * -> actual value).
+# The cron schedule is replaced by deploy.py (31 1,9,17 * * * -> actual value).
 #
 # Secrets required in each store repo (set automatically by deploy.py):
 #   STORE_KEY               — store key, e.g. "drogaleste"
@@ -28,7 +28,7 @@ concurrency:
 
 on:
   schedule:
-    - cron: '31 1,5,9,13,17,21 * * *'   # per-store frequency tier — set by deploy.py (see STORE_SCHEDULE)
+    - cron: '31 1,9,17 * * *'   # per-store frequency tier — set by deploy.py (see STORE_SCHEDULE)
   workflow_dispatch:
     inputs:
       limit:
@@ -79,6 +79,7 @@ jobs:
           echo "Created .env for FARMACONDE"
 
       - name: Run scraper
+        id: scrape
         run: |
           STORE="${{ secrets.STORE_KEY }}"
           ARGS="--stores $STORE --log"
@@ -109,14 +110,15 @@ jobs:
           fi
 
       - name: Mark stale offers unavailable
-        if: success()
+        # Depends on the scrape only: a blocked price enricher must not stop cleanup.
+        if: ${{ !cancelled() && steps.scrape.outcome == 'success' }}
         # Scrapers only upsert what they find, so products that drop off the site
         # keep is_available=true forever. After a successful scrape, flip anything
         # not refreshed in the last 24h to unavailable (it left the catalogue).
         run: python -m db.db_manager mark-stale "${{ secrets.STORE_KEY }}" --hours 24
 
       - name: Prune old price history
-        if: success()
+        if: ${{ !cancelled() && steps.scrape.outcome == 'success' }}
         run: python -m db.db_manager prune "${{ secrets.STORE_KEY }}" --days 180
 
       - name: Keep-alive commit
